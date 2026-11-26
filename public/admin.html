@@ -97,6 +97,7 @@
 
     .tabs-row {
       display: flex;
+      overflow-x: auto;
       gap: 4px;
       border-bottom: 1px solid var(--border);
       margin: 4px 0 14px;
@@ -104,6 +105,7 @@
 
     .tab-button {
       position: relative;
+      flex-shrink: 0;
       border: 0;
       border-radius: 6px 6px 0 0;
       background: transparent;
@@ -815,6 +817,7 @@
     <button class="tab-button" data-tab="sms" aria-pressed="false">SMS</button>
     <button class="tab-button" data-tab="logs" aria-pressed="false">Logg</button>
     <button class="tab-button" data-tab="tools" aria-label="Verktøy og NIF" aria-pressed="false">Verktøy</button>
+    <button class="tab-button" data-tab="climate" aria-pressed="false">Klima og energi</button>
   </div>
 
   <main>
@@ -1333,6 +1336,24 @@
         <div id="legalPreview" class="legal-preview mt-2" style="display:none;"></div>
         <details class="mt-2"><summary>Publiserte versjoner</summary><div id="legalHistory" class="mt-1"></div></details>
       </section>
+    </section>
+    <section id="tab-climate" class="tab-panel" aria-labelledby="climateTitle">
+      <div class="card">
+        <h2 id="climateTitle">Klima og energi</h2>
+        <div class="input-grid">
+          <div>
+            <label for="climatePeriod">Historikk</label>
+            <select id="climatePeriod">
+              <option value="1">Siste time</option>
+              <option value="24" selected>Siste døgn</option>
+              <option value="168">Siste 7 døgn</option>
+            </select>
+          </div>
+          <div><button id="climateRefresh" type="button" class="btn-secondary">Oppdater visning</button></div>
+        </div>
+        <p id="climateStatus" class="small text-muted" role="status"></p>
+      </div>
+      <div id="climateSources"></div>
     </section>
   </main>
   
@@ -3982,6 +4003,167 @@ if (defaultFilterBtn) { defaultFilterBtn.classList.add('active'); defaultFilterB
     }
   });
 
+  const climatePeriod = document.getElementById('climatePeriod');
+  const climateRefresh = document.getElementById('climateRefresh');
+  const climateStatus = document.getElementById('climateStatus');
+  const climateSources = document.getElementById('climateSources');
+  const climateDate = new Intl.DateTimeFormat('nb-NO', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Oslo' });
+  const climateNumber = new Intl.NumberFormat('nb-NO', { maximumFractionDigits: 2 });
+  const climateMetrics = {
+    supply_temperature: ['Tilluft', '°C'],
+    outdoor_temperature: ['Utetemperatur', '°C'],
+    exhaust_temperature: ['Avkast', '°C'],
+    extract_temperature: ['Avtrekk', '°C'],
+    indoor_temperature: ['Innetemperatur', '°C'],
+    target_temperature: ['Innstilt temperatur', '°C'],
+    humidity: ['Relativ luftfuktighet', '%'],
+    heater_power: ['Varmebatteriets effekt', 'W'],
+    supply_fan_rpm: ['Tilluftsvifte', 'o/min'],
+    extract_fan_rpm: ['Avtrekksvifte', 'o/min'],
+    supply_fan_percent: ['Tilluftsvifte', '%'],
+    extract_fan_percent: ['Avtrekksvifte', '%'],
+    ventilation_mode: ['Ventilasjonsmodus', ''],
+    supply_target_home: ['Innstilt tilluft i Hjem-modus', '°C'],
+    supply_target_away: ['Innstilt tilluft i Borte-modus', '°C'],
+    filter_remaining: ['Gjenværende filtertid', '%'],
+    running: ['Varmepumpe', ''],
+    mode: ['Driftsmodus', ''],
+    fan_mode: ['Vifteinnstilling', ''],
+    energy_year: ['Rapportert energiforbruk hittil i år', 'kWh'],
+  };
+  const climateModes = {
+    auto: 'Auto', cool: 'Kjøling', heat: 'Oppvarming', dry: 'Avfukting', fan: 'Vifte',
+    quiet: 'Stille', low: 'Lav', medium_low: 'Middels lav', medium: 'Middels',
+    medium_high: 'Middels høy', high: 'Høy',
+    off: 'Av', away: 'Borte', home: 'Hjem', cooker_hood: 'Kjøkkenhette',
+    fireplace: 'Ildsted', temporary_high: 'Midlertidig høy',
+  };
+  const climateErrors = {
+    authentication_failed: 'Innlogging avvist',
+    device_not_found: 'Fant ingen tilknyttet enhet',
+    multiple_devices: 'Flere enheter funnet. Velg enhet i Render-konfigurasjonen.',
+    device_offline: 'Enheten er frakoblet skyen',
+    network_error: 'Ingen forbindelse til skytjenesten',
+    http_error: 'Skytjenesten avviste forespørselen',
+    invalid_response: 'Uventet svar fra skytjenesten',
+    no_measurements: 'Skytjenesten leverte ingen måleverdier',
+    storage_error: 'Kunne ikke lagre målingen',
+  };
+  let climateRequest;
+
+  function climateElement(tag, text, className) {
+    const element = document.createElement(tag);
+    if (text !== undefined) element.textContent = text;
+    if (className) element.className = className;
+    return element;
+  }
+
+  function climateValue(sample, key, unit) {
+    const value = sample.metrics[key];
+    if (typeof value === 'boolean') return value ? 'På' : 'Av';
+    if (typeof value !== 'number') return climateModes[value] || value;
+    return unit ? `${climateNumber.format(value)} ${unit}` : climateNumber.format(value);
+  }
+
+  function renderClimateSource(source) {
+    const card = climateElement('article', undefined, 'card');
+    card.append(climateElement('h3', source.label));
+    const status = {
+      disabled: 'Innsamling er deaktivert eller mangler konto.',
+      missing_configuration: 'Konfigurasjonen i Render er ufullstendig.',
+      pending: 'Venter på første innsamling.',
+      ok: 'Siste innsamling lyktes.',
+      error: climateErrors[source.error] || 'Innsamling feilet.',
+    };
+    card.append(climateElement('p', status[source.status], 'small'));
+    if (source.status === 'error' && source.nextAttemptAt) {
+      card.append(climateElement('p', 'Neste forsøk ' + climateDate.format(new Date(source.nextAttemptAt)), 'small text-muted'));
+    }
+    if (source.energyWarning) {
+      card.append(climateElement('p', 'Kunne ikke oppdatere energirapporten fra Toshiba.', 'small text-muted'));
+    }
+    if (!source.latest) {
+      card.append(climateElement('p', 'Ingen lagrede målinger.', 'small text-muted'));
+      return card;
+    }
+    const lastDate = climateDate.format(new Date(source.latest.measuredAt));
+    card.append(climateElement('p', `Sist hentet ${lastDate}${source.stale ? ' · eldre måling' : ''}`, 'small text-muted'));
+    const latest = climateElement('dl', undefined, 'member-read-list');
+    const history = source.history.filter(sample => sample.deviceId === source.latest.deviceId);
+    const available = Object.entries(climateMetrics).filter(([key]) =>
+      Object.hasOwn(source.latest.metrics, key) || history.some(sample => Object.hasOwn(sample.metrics, key)));
+    for (const [key, [label, unit]] of available) {
+      const sample = Object.hasOwn(source.latest.metrics, key) ? source.latest :
+        history.find(sample => Object.hasOwn(sample.metrics, key));
+      const time = sample === source.latest ? '' : ` · ${climateDate.format(new Date(sample.measuredAt))}`;
+      latest.append(climateElement('dt', label), climateElement('dd', climateValue(sample, key, unit) + time));
+    }
+    card.append(latest);
+    if (!history.length) {
+      card.append(climateElement('p', 'Ingen målinger i valgt periode.', 'small text-muted'));
+      return card;
+    }
+
+    const details = climateElement('details');
+    details.append(climateElement('summary', 'Målehistorikk'));
+    const select = climateElement('select');
+    select.id = 'climateMetric-' + source.id;
+    const label = climateElement('label', 'Måling');
+    label.htmlFor = select.id;
+    for (const [key, [name, unit]] of available) {
+      const option = climateElement('option', unit ? `${name} (${unit})` : name);
+      option.value = key;
+      select.append(option);
+    }
+    const rows = climateElement('dl', undefined, 'member-read-list');
+    function renderRows() {
+      const key = select.value;
+      const unit = climateMetrics[key]?.[1];
+      const fragment = document.createDocumentFragment();
+      for (const sample of history) {
+        if (!Object.hasOwn(sample.metrics, key)) continue;
+        fragment.append(climateElement('dt', climateDate.format(new Date(sample.measuredAt))),
+          climateElement('dd', climateValue(sample, key, unit)));
+      }
+      if (!fragment.childNodes.length) {
+        rows.replaceChildren();
+        emptyHistory.hidden = false;
+        return;
+      }
+      emptyHistory.hidden = true;
+      rows.replaceChildren(fragment);
+    }
+    const emptyHistory = climateElement('p', 'Ingen målinger i valgt periode.', 'small text-muted');
+    select.addEventListener('change', renderRows);
+    details.addEventListener('toggle', () => { if (details.open) renderRows(); });
+    details.append(label, select, rows, emptyHistory);
+    card.append(details);
+    return card;
+  }
+
+  async function loadClimate() {
+    climateRequest?.abort();
+    const request = new AbortController();
+    climateRequest = request;
+    climateStatus.textContent = 'Henter målinger …';
+    climateSources.replaceChildren();
+    try {
+      const res = await fetch('/admin/climate?hours=' + climatePeriod.value, { signal: request.signal });
+      if (!res.ok) throw new Error('climate_unavailable');
+      const data = await res.json();
+      if (request.signal.aborted) return;
+      climateSources.replaceChildren(...data.sources.map(renderClimateSource));
+      climateStatus.textContent = data.enabled
+        ? `Måleintervall ${data.intervalMinutes} min · lokal tid`
+        : 'Automatisk innsamling er slått av.';
+    } catch {
+      if (!request.signal.aborted) climateStatus.textContent = 'Kunne ikke hente klimamålingene.';
+    }
+  }
+
+  climateRefresh.addEventListener('click', loadClimate);
+  climatePeriod.addEventListener('change', loadClimate);
+
   // ------- FANER -------
   const tabButtons = document.querySelectorAll('.tab-button');
   const tabPanels = document.querySelectorAll('.tab-panel');
@@ -3999,6 +4181,7 @@ if (defaultFilterBtn) { defaultFilterBtn.classList.add('active'); defaultFilterB
       btn.setAttribute('aria-pressed', 'true');
       const panel = document.getElementById('tab-' + target);
       if (panel) panel.classList.add('active');
+      if (target === 'climate') loadClimate();
 
       // Default underfane når "Logg" åpnes
       if (target === 'logs' && typeof setLogSubtab === 'function') {

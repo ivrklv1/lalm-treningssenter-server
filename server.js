@@ -33,6 +33,7 @@ const { bindingBackfillRevision, prepareBindingBackfill, saveBindingBackfill } =
 const { prepareAdminMemberEdit } = require('./memberAdminEdit');
 const { analyzeNifImport } = require('./nifImport');
 const { createVisitStats } = require('./visitStats');
+const { createClimate } = require('./climate');
 const { doorActivitySummary } = require('./doorActivity');
 const { readVisitHistory } = require('./visitHistory');
 const { createLegalDocuments, LegalDocumentError } = require('./legalDocuments');
@@ -103,6 +104,7 @@ const MEMBERS_FILE = path.join(DATA_DIR, 'members.json');
 const ORDERS_FILE  = path.join(DATA_DIR, 'orders.json');
 const PLANS_FILE   = path.join(DATA_DIR, 'plans.json');
 const visitStats = createVisitStats({ dataDir: DATA_DIR });
+const climate = createClimate({ dataDir: DATA_DIR });
 const legalDocuments = createLegalDocuments({ dataDir: DATA_DIR });
 const legalMemberSession = createLegalMemberSession({ dataDir: DATA_DIR });
 const legalAcknowledgements = createLegalAcknowledgements({ dataDir: DATA_DIR, legalDocuments });
@@ -1100,6 +1102,18 @@ app.post('/membership/signup', (req, res) => {
 // =====================================================
 // ADMIN-API (NYTT) – brukt av admin.html
 // =====================================================
+
+app.get('/admin/climate', basicAuth, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const hours = req.query.hours ?? '24';
+  if (!['1', '24', '168'].includes(hours)) return res.status(400).json({ error: 'invalid_period' });
+  try {
+    res.json(await climate.overview(Number(hours)));
+  } catch {
+    console.warn('[CLIMATE] history_read_failed');
+    res.status(503).json({ error: 'climate_history_unavailable' });
+  }
+});
 
 // Hent alle medlemmer (nytt admin-UI)
 app.get('/admin/members', basicAuth, (req, res) => {
@@ -4496,12 +4510,7 @@ async function runBackupOnce() {
   const tmpPath = path.join(os.tmpdir(), fileName);
 
   // tar -czf <tmpPath> -C <dataDir> .
-  await new Promise((resolve, reject) => {
-    execFile('tar', ['-czf', tmpPath, '-C', BACKUP_DATA_DIR, '.'], (err) => {
-      if (err) return reject(err);
-      resolve();
-    });
-  });
+  await climate.withBackup(() => execFileAsync('tar', ['-czf', tmpPath, '-C', BACKUP_DATA_DIR, '.']));
 
   const key = `${prefix}${fileName}`;
   const s3 = getS3Client();
@@ -4642,4 +4651,5 @@ if (process.env.VIPPS_CLIENT_ID && process.env.VIPPS_CLIENT_SECRET &&
 // ----------------------------
 app.listen(PORT, () => {
   console.log(`✅ Server kjører på http://localhost:${PORT}`);
+  climate.start();
 });

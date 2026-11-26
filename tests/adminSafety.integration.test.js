@@ -58,6 +58,19 @@ test('admin keeps shared-email members separate and previews NIF changes before 
     }
     assert.match(output, /Server kjører på/);
 
+    assert.equal((await fetch(base + '/admin/climate')).status, 401);
+    assert.equal((await fetch(base + '/admin/climate?hours=0', { headers })).status, 400);
+    const climateResponse = await fetch(base + '/admin/climate', { headers });
+    assert.equal(climateResponse.status, 200);
+    assert.equal(climateResponse.headers.get('cache-control'), 'no-store');
+    const climate = await climateResponse.json();
+    assert.equal(climate.enabled, false);
+    assert.deepEqual(climate.sources.map(source => [source.id, source.status, source.history]), [
+      ['flexit', 'disabled', []], ['toshiba', 'disabled', []],
+    ]);
+    const adminPage = await fetch(base + '/admin.html', { headers });
+    assert.match(await adminPage.text(), /data-tab="climate"[^>]*>Klima og energi</);
+
     const doorPreview = await post('/api/member-door-preview/open', { doorId: 'styrkerom' });
     assert.equal(doorPreview.status, 404);
     assert.equal((await doorPreview.json()).error, 'door_preview_disabled');
